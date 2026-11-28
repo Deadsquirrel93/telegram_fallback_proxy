@@ -82,6 +82,25 @@ docker run -d \
   telegram-proxy
 ```
 
+### 3. Multiple bots
+
+One instance serves one bot. For every additional bot, run another container from the same image with its own env file, its own name and its own host port. The port inside the container can stay `8080`.
+
+```bash
+cp .env.example .env.bot2   # fill in the second bot's TELEGRAM_TOKEN and ACCESS_TOKEN
+```
+
+```bash
+docker run -d \
+  --name telegram-proxy-bot2 \
+  --restart unless-stopped \
+  -p 8081:8080 \
+  --env-file .env.bot2 \
+  telegram-proxy
+```
+
+Every instance is fully independent: it has its own `ACCESS_TOKEN` and its own healthcheck on its own port, and a client of one bot cannot send messages as another. `.env.*` files are kept out of both git and the Docker image.
+
 ---
 
 ## 🔗 Usage

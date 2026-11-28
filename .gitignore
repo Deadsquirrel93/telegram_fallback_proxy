@@ -19,6 +19,8 @@ go.work
 
 # Env files
 .env
+.env.*
+!.env.example
 
 # Agent prompts
 prompts/

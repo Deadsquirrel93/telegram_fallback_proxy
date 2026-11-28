@@ -25,6 +25,12 @@
 
 Сервис может читать настройки из `.env` или из системных переменных окружения. Минимально обязательны только `TELEGRAM_TOKEN` и `ACCESS_TOKEN`.
 
+Скопируйте шаблон и впишите свои токены — `.env` в git не попадает:
+
+```bash
+cp .env.example .env
+```
+
 ```env
 TELEGRAM_TOKEN=your_telegram_bot_token
 ACCESS_TOKEN=your_api_access_token
@@ -131,13 +137,16 @@ curl -X GET http://localhost:8080/healthz \
 - `400 Bad Request` — отсутствует `chat_id` или `message`, либо передан невалидный JSON.
 - `401 Unauthorized` — неверный или отсутствующий `X-Access-Token`.
 - `405 Method Not Allowed` — используется не `POST`.
-- `500 Internal Server Error` — ошибка при отправке сообщения в Telegram.
+- `400 Bad Request` / `403 Forbidden` — Telegram отклонил сообщение (например, `chat not found`, слишком длинный текст, бот заблокирован пользователем). В теле — описание ошибки от Telegram; повторять запрос бессмысленно.
+- `429 Too Many Requests` — превышен лимит Telegram. Заголовок `Retry-After` говорит, через сколько секунд повторить.
+- `500 Internal Server Error` — Telegram недоступен, не ответил вовремя или токен бота неверный.
 
 ### Healthcheck
 
 - `200 OK` — сервис доступен и токен валиден.
 - `401 Unauthorized` — неверный или отсутствующий `X-Access-Token`.
 - `405 Method Not Allowed` — используется не `GET`.
+- `503 Service Unavailable` — Telegram API недоступен или токен бота неверный.
 
 ---
 
@@ -157,4 +166,13 @@ SHUTDOWN_TIMEOUT=15
 ## 🛡️ Безопасность
 
 - Все рабочие эндпоинты, включая `healthcheck`, требуют корректный заголовок `X-Access-Token`.
+- Токен бота никогда не пишется в логи и не отдаётся клиенту.
 - При необходимости можно дополнительно ограничить доступ к API по IP.
+
+---
+
+## 🧪 Тесты
+
+```bash
+go test ./...
+```

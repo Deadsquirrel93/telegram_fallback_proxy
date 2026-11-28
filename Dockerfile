@@ -1,4 +1,4 @@
-FROM golang:1.21-alpine AS builder
+FROM golang:1.27.4-alpine3.24 AS builder
 
 WORKDIR /app
 
@@ -7,9 +7,9 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o telegram-proxy .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o telegram-proxy .
 
-FROM alpine:latest  
+FROM alpine:3.24.4
 
 RUN apk --no-cache add ca-certificates
 

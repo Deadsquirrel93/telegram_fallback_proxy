@@ -25,6 +25,12 @@ Receives HTTP requests and forwards texts to the specified `chat_id`.
 
 The service can load configuration from `.env` or from system environment variables. Only `TELEGRAM_TOKEN` and `ACCESS_TOKEN` are strictly required.
 
+Copy the template and fill in your tokens — `.env` is git-ignored:
+
+```bash
+cp .env.example .env
+```
+
 ```env
 TELEGRAM_TOKEN=your_telegram_bot_token
 ACCESS_TOKEN=your_api_access_token
@@ -131,13 +137,16 @@ The Telegram check is bounded by a 5-second timeout so the healthcheck never han
 - `400 Bad Request` — missing `chat_id` or `message`, or invalid JSON body.
 - `401 Unauthorized` — missing or invalid `X-Access-Token`.
 - `405 Method Not Allowed` — method is not `POST`.
-- `500 Internal Server Error` — Telegram API request failed.
+- `400 Bad Request` / `403 Forbidden` — Telegram rejected the message (e.g. `chat not found`, text too long, bot blocked by the user). The body holds Telegram's description; retrying will not help.
+- `429 Too Many Requests` — Telegram rate limit hit. The `Retry-After` header says how many seconds to wait.
+- `500 Internal Server Error` — Telegram is unreachable, timed out, or the bot token is invalid.
 
 ### Healthcheck
 
 - `200 OK` — service is reachable and the token is valid.
 - `401 Unauthorized` — missing or invalid `X-Access-Token`.
 - `405 Method Not Allowed` — method is not `GET`.
+- `503 Service Unavailable` — Telegram API is unreachable or the bot token is invalid.
 
 ---
 
@@ -157,4 +166,13 @@ SHUTDOWN_TIMEOUT=15
 ## 🛡️ Security Advice
 
 - All working endpoints, including `healthcheck`, require a valid `X-Access-Token`.
+- The bot token is never written to logs or returned to clients.
 - If you expose the service to a public subnet, consider adding IP whitelisting as an extra layer.
+
+---
+
+## 🧪 Tests
+
+```bash
+go test ./...
+```

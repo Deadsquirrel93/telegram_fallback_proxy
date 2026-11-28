@@ -5,11 +5,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -33,18 +36,22 @@ type telegramPayload struct {
 }
 
 var (
-	// defaultClient is reused across requests. It defines a timeout to prevent Goroutine leaks
-	// and hanging if the Telegram API server is slow or unresponsive.
+	// defaultClient is reused across requests. Its timeout is below the server's
+	// WriteTimeout (10s), so a slow Telegram still gets the caller a proper error
+	// instead of a dropped connection.
 	defaultClient = &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout: 8 * time.Second,
 	}
+
+	// telegramAPI is a variable so tests can point it at a fake server.
+	telegramAPI = "https://api.telegram.org"
 )
 
 const (
-	defaultProxyEndpoint            = "/service/proxy/telegram"
-	defaultHealthcheckEndpoint      = "/healthz"
-	defaultPort                     = "8080"
-	defaultShutdownTimeoutSeconds   = 15
+	defaultProxyEndpoint          = "/service/proxy/telegram"
+	defaultHealthcheckEndpoint    = "/healthz"
+	defaultPort                   = "8080"
+	defaultShutdownTimeoutSeconds = 15
 )
 
 func normalizeListenAddr(port string) string {
@@ -60,73 +67,155 @@ func normalizeListenAddr(port string) string {
 }
 
 func authorizeRequest(r *http.Request, accessToken string) bool {
-	return r.Header.Get("X-Access-Token") == accessToken
+	return subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Access-Token")), []byte(accessToken)) == 1
 }
 
-// sendMessage sends a standard text message to the specified Telegram chat.
-// It uses the provided bot token, encodes the data using JSON, and returns an error
-// wrapped with context if the API call fails.
-func sendMessage(token, chatID, message string) error {
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", token)
-
-	payload := telegramPayload{
-		ChatID: chatID,
-		Text:   message,
-	}
-
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("failed to marshal payload: %w", err)
-	}
-
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("failed to create http request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	// Pre-execute network request
-	resp, err := defaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("http request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		// Read a limited amount of data to avoid resource exhaustion in case of unexpectedly large error answers
-		responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 10*1024))
-		return fmt.Errorf("telegram API error (status %d): %s", resp.StatusCode, string(responseBody))
-	}
-
-	return nil
+// telegramError is a non-200 answer from the Bot API.
+type telegramError struct {
+	Status      int    `json:"-"`
+	Description string `json:"description"`
+	Parameters  struct {
+		RetryAfter int `json:"retry_after"`
+	} `json:"parameters"`
 }
 
-// checkTelegram verifies that the Telegram Bot API is reachable and the bot
-// token is valid by calling the lightweight getMe method. It returns an error
-// wrapped with context if the API is unreachable or responds with a non-OK status.
-// The provided context bounds the request duration so the healthcheck never
-// hangs longer than the caller allows.
-func checkTelegram(ctx context.Context, token string) error {
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/getMe", token)
+func (e *telegramError) Error() string {
+	return fmt.Sprintf("telegram API error (status %d): %s", e.Status, e.Description)
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+// withoutURL drops the request URL from net/http errors: it contains the bot token.
+func withoutURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
+}
+
+// callTelegram calls a Bot API method: POST with a JSON payload, or GET when
+// payload is nil. A non-200 answer is returned as *telegramError.
+func callTelegram(ctx context.Context, token, method string, payload any) error {
+	httpMethod, body := http.MethodGet, io.Reader(nil)
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("failed to marshal payload: %w", err)
+		}
+		httpMethod, body = http.MethodPost, bytes.NewReader(b)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, httpMethod, fmt.Sprintf("%s/bot%s/%s", telegramAPI, token, method), body)
 	if err != nil {
-		return fmt.Errorf("failed to create http request: %w", err)
+		return fmt.Errorf("failed to create http request: %w", withoutURL(err))
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 
 	resp, err := defaultClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("http request failed: %w", err)
+		return fmt.Errorf("http request failed: %w", withoutURL(err))
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		// Read a limited amount of data to avoid resource exhaustion in case of unexpectedly large error answers
-		responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 10*1024))
-		return fmt.Errorf("telegram API error (status %d): %s", resp.StatusCode, string(responseBody))
+	if resp.StatusCode == http.StatusOK {
+		return nil
 	}
 
-	return nil
+	// Read a limited amount of data to avoid resource exhaustion in case of unexpectedly large error answers
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 10*1024))
+	tgErr := &telegramError{Status: resp.StatusCode}
+	if json.Unmarshal(raw, tgErr) != nil || tgErr.Description == "" {
+		tgErr.Description = string(raw)
+	}
+	return tgErr
+}
+
+// newMux wires the proxy and healthcheck handlers.
+func newMux(botToken, accessToken, proxyEndpoint, healthcheckEndpoint string) *http.ServeMux {
+	proxyHandler := func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeRequest(r, accessToken) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		// Prevent huge payloads via LimitReader (e.g. 1 MB limit)
+		// This protects the service from reading indefinitely large requests.
+		limitReader := io.LimitReader(r.Body, 1024*1024)
+		var req TelegramRequest
+		if err := json.NewDecoder(limitReader).Decode(&req); err != nil {
+			http.Error(w, "Invalid request body", http.StatusBadRequest)
+			return
+		}
+
+		if req.ChatID == "" || req.Message == "" {
+			http.Error(w, "Missing chat_id or message fields", http.StatusBadRequest)
+			return
+		}
+
+		payload := telegramPayload{ChatID: req.ChatID, Text: req.Message}
+		if err := callTelegram(r.Context(), botToken, "sendMessage", payload); err != nil {
+			log.Printf("Failed to send message to [%s]: %v", req.ChatID, err)
+
+			// Errors the caller can act on are passed through; anything else
+			// (bad bot token, Telegram outage, network) is our problem: 500.
+			var tgErr *telegramError
+			if errors.As(err, &tgErr) {
+				switch tgErr.Status {
+				case http.StatusTooManyRequests:
+					if tgErr.Parameters.RetryAfter > 0 {
+						w.Header().Set("Retry-After", strconv.Itoa(tgErr.Parameters.RetryAfter))
+					}
+					fallthrough
+				case http.StatusBadRequest, http.StatusForbidden:
+					http.Error(w, tgErr.Description, tgErr.Status)
+					return
+				}
+			}
+			http.Error(w, "Failed to send message via Telegram", http.StatusInternalServerError)
+			return
+		}
+
+		w.WriteHeader(http.StatusNoContent)
+	}
+
+	healthcheckHandler := func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeRequest(r, accessToken) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		// Verify Telegram API reachability with a bounded timeout so the
+		// healthcheck never hangs longer than the server's WriteTimeout.
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+
+		resp := map[string]string{
+			"status":   "ok",
+			"telegram": "ok",
+		}
+		statusCode := http.StatusOK
+
+		if err := callTelegram(ctx, botToken, "getMe", nil); err != nil {
+			log.Printf("Healthcheck: Telegram API unavailable: %v", err)
+			resp["status"] = "degraded"
+			resp["telegram"] = "unavailable"
+			// Signal unhealthy state to orchestrators / monitors via status code.
+			statusCode = http.StatusServiceUnavailable
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			log.Printf("Failed to write healthcheck response: %v", err)
+		}
+	}
+
+	// Method patterns make ServeMux answer 405 with an Allow header on its own.
+	mux := http.NewServeMux()
+	mux.HandleFunc(http.MethodPost+" "+proxyEndpoint, proxyHandler)
+	mux.HandleFunc(http.MethodGet+" "+healthcheckEndpoint, healthcheckHandler)
+	return mux
 }
 
 func main() {
@@ -153,88 +242,12 @@ func main() {
 		healthcheckEndpoint = defaultHealthcheckEndpoint
 	}
 
-	// Define handler for HTTP POST mapping
-	proxyHandler := func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-
-		if !authorizeRequest(r, accessToken) {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-
-		// Prevent huge payloads via LimitReader (e.g. 1 MB limit)
-		// This protects the service from reading indefinitely large requests.
-		limitReader := io.LimitReader(r.Body, 1024*1024)
-		var req TelegramRequest
-		if err := json.NewDecoder(limitReader).Decode(&req); err != nil {
-			http.Error(w, "Invalid request body", http.StatusBadRequest)
-			return
-		}
-
-		if req.ChatID == "" || req.Message == "" {
-			http.Error(w, "Missing chat_id or message fields", http.StatusBadRequest)
-			return
-		}
-
-		if err := sendMessage(botToken, req.ChatID, req.Message); err != nil {
-			log.Printf("Failed to send message to [%s]: %v", req.ChatID, err)
-			http.Error(w, "Failed to send message via Telegram", http.StatusInternalServerError)
-			return
-		}
-
-		w.WriteHeader(http.StatusNoContent)
-	}
-
-	healthcheckHandler := func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-
-		if !authorizeRequest(r, accessToken) {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-
-		// Verify Telegram API reachability with a bounded timeout so the
-		// healthcheck never hangs longer than the server's WriteTimeout.
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
-
-		resp := map[string]string{
-			"status":   "ok",
-			"telegram": "ok",
-		}
-		statusCode := http.StatusOK
-
-		if err := checkTelegram(ctx, botToken); err != nil {
-			log.Printf("Healthcheck: Telegram API unavailable: %v", err)
-			resp["status"] = "degraded"
-			resp["telegram"] = "unavailable"
-			// Signal unhealthy state to orchestrators / monitors via status code.
-			statusCode = http.StatusServiceUnavailable
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(statusCode)
-		if err := json.NewEncoder(w).Encode(resp); err != nil {
-			log.Printf("Failed to write healthcheck response: %v", err)
-		}
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc(proxyEndpoint, proxyHandler)
-	mux.HandleFunc(healthcheckEndpoint, healthcheckHandler)
-
 	// Use custom http.Server instead of http.ListenAndServe
 	// This ensures Read and Write timeouts are set to prevent DDoS (Slowloris attacks)
 	// and dangling goroutines.
 	server := &http.Server{
 		Addr:         listenAddr,
-		Handler:      mux,
+		Handler:      newMux(botToken, accessToken, proxyEndpoint, healthcheckEndpoint),
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 10 * time.Second,
 		IdleTimeout:  120 * time.Second,

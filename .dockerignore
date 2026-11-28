@@ -1,5 +1,9 @@
 .git
 .env
-Readme.md
-Readme_en.md
-Dockerfile
+.env.example
+*.md
+*_test.go
+telegram-proxy
+.DS_Store
+prompts/
+.claude/

@@ -116,10 +116,20 @@ curl -X POST http://localhost:8080/service/proxy/telegram \
 
 ### Request Payload
 
-| Field    | Type    | Description                   |
-|----------|---------|-------------------------------|
-| chat_id  | string  | Destination Chat / User ID    |
-| message  | string  | The text content to send      |
+| Field      | Type    | Description                                                        |
+|------------|---------|--------------------------------------------------------------------|
+| chat_id    | string  | Destination Chat / User ID                                         |
+| message    | string  | The text content to send                                           |
+| parse_mode | string  | Optional: `HTML`, `MarkdownV2` or `Markdown`. Omit it for plain text |
+
+Telegram accepts at most 4096 characters. Longer plain text is cut to the limit and ends with `…`, so the message still arrives. Text with `parse_mode` is never cut (cutting could break the markup): if it is over the limit, Telegram's `400` is returned.
+
+```bash
+curl -X POST http://localhost:8080/service/proxy/telegram \
+  -H "Content-Type: application/json" \
+  -H "X-Access-Token: your_api_access_token" \
+  -d '{"chat_id": "123456789", "message": "<b>Server is down</b>", "parse_mode": "HTML"}'
+```
 
 ---
 

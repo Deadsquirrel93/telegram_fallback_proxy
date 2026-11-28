@@ -19,20 +19,23 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf16"
 
 	"github.com/joho/godotenv"
 )
 
 // TelegramRequest represents the expected JSON payload from the client.
 type TelegramRequest struct {
-	ChatID  string `json:"chat_id"`
-	Message string `json:"message"`
+	ChatID    string `json:"chat_id"`
+	Message   string `json:"message"`
+	ParseMode string `json:"parse_mode"` // optional: HTML, MarkdownV2 or Markdown; empty means plain text
 }
 
 // telegramPayload represents the outgoing JSON structure required by Telegram API.
 type telegramPayload struct {
-	ChatID string `json:"chat_id"`
-	Text   string `json:"text"`
+	ChatID    string `json:"chat_id"`
+	Text      string `json:"text"`
+	ParseMode string `json:"parse_mode,omitempty"`
 }
 
 var (
@@ -131,6 +134,26 @@ func callTelegram(ctx context.Context, token, method string, payload any) error 
 	return tgErr
 }
 
+// telegramMaxText is the sendMessage text limit. Counted in UTF-16 code units:
+// Telegram measures text that way, and it is never fewer than characters.
+const telegramMaxText = 4096
+
+// truncateText cuts text longer than telegramMaxText and ends it with "…",
+// so a long alert arrives shortened instead of being rejected by Telegram.
+func truncateText(s string) string {
+	units, cut := 0, -1
+	for i, r := range s {
+		units += utf16.RuneLen(r)
+		if cut < 0 && units > telegramMaxText-1 {
+			cut = i // the prefix before this rune leaves room for "…"
+		}
+		if units > telegramMaxText {
+			return s[:cut] + "…"
+		}
+	}
+	return s
+}
+
 // newMux wires the proxy and healthcheck handlers.
 func newMux(botToken, accessToken, proxyEndpoint, healthcheckEndpoint string) *http.ServeMux {
 	proxyHandler := func(w http.ResponseWriter, r *http.Request) {
@@ -153,7 +176,12 @@ func newMux(botToken, accessToken, proxyEndpoint, healthcheckEndpoint string) *h
 			return
 		}
 
-		payload := telegramPayload{ChatID: req.ChatID, Text: req.Message}
+		payload := telegramPayload{ChatID: req.ChatID, Text: req.Message, ParseMode: req.ParseMode}
+		// ponytail: formatted text is not cut, as that could break its markup;
+		// over 4096 it gets Telegram's 400. Strip tags before cutting if that becomes a problem.
+		if payload.ParseMode == "" {
+			payload.Text = truncateText(payload.Text)
+		}
 		if err := callTelegram(r.Context(), botToken, "sendMessage", payload); err != nil {
 			log.Printf("Failed to send message to [%s]: %v", req.ChatID, err)
 

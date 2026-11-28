@@ -116,10 +116,20 @@ curl -X POST http://localhost:8080/service/proxy/telegram \
 
 ### Параметры запроса
 
-| Поле     | Тип     | Описание                     |
-|----------|---------|------------------------------|
-| chat_id  | string  | ID чата или пользователя     |
-| message  | string  | Текст сообщения              |
+| Поле       | Тип     | Описание                                                         |
+|------------|---------|------------------------------------------------------------------|
+| chat_id    | string  | ID чата или пользователя                                         |
+| message    | string  | Текст сообщения                                                  |
+| parse_mode | string  | Необязательно: `HTML`, `MarkdownV2` или `Markdown`. Без него — обычный текст |
+
+Telegram принимает не больше 4096 символов. Более длинный обычный текст прокси обрезает до лимита и ставит в конце `…`, чтобы сообщение дошло. Текст с `parse_mode` не обрезается (обрезка может сломать разметку): если он длиннее лимита, вернётся `400` от Telegram.
+
+```bash
+curl -X POST http://localhost:8080/service/proxy/telegram \
+  -H "Content-Type: application/json" \
+  -H "X-Access-Token: your_api_access_token" \
+  -d '{"chat_id": "123456789", "message": "<b>Сервер упал</b>", "parse_mode": "HTML"}'
+```
 
 ---
 

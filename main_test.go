@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 const (
@@ -23,6 +24,7 @@ const (
 type telegramCall struct {
 	Path string
 	Body telegramPayload
+	Raw  string
 }
 
 // fakeTelegram points telegramAPI at a local server that answers every call
@@ -31,9 +33,10 @@ func fakeTelegram(t *testing.T, status int, body string) *[]telegramCall {
 	t.Helper()
 	calls := &[]telegramCall{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
 		var p telegramPayload
-		_ = json.NewDecoder(r.Body).Decode(&p)
-		*calls = append(*calls, telegramCall{Path: r.URL.Path, Body: p})
+		_ = json.Unmarshal(raw, &p)
+		*calls = append(*calls, telegramCall{Path: r.URL.Path, Body: p, Raw: string(raw)})
 		w.WriteHeader(status)
 		io.WriteString(w, body)
 	}))
@@ -112,9 +115,79 @@ func TestProxySendsMessage(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204; body %q", rec.Code, rec.Body)
 	}
-	want := telegramCall{Path: "/bot" + testBotToken + "/sendMessage", Body: telegramPayload{ChatID: "42", Text: "hello"}}
-	if len(*calls) != 1 || (*calls)[0] != want {
-		t.Fatalf("telegram calls = %+v, want [%+v]", *calls, want)
+	wantPath, wantBody := "/bot"+testBotToken+"/sendMessage", telegramPayload{ChatID: "42", Text: "hello"}
+	if len(*calls) != 1 || (*calls)[0].Path != wantPath || (*calls)[0].Body != wantBody {
+		t.Fatalf("telegram calls = %+v, want one %s with %+v", *calls, wantPath, wantBody)
+	}
+	// Without parse_mode the text must stay plain, exactly as before the field existed.
+	if strings.Contains((*calls)[0].Raw, "parse_mode") {
+		t.Fatalf("parse_mode must be omitted when not given, sent %s", (*calls)[0].Raw)
+	}
+}
+
+func TestProxyPassesParseMode(t *testing.T) {
+	calls := fakeTelegram(t, http.StatusOK, `{"ok":true}`)
+
+	rec := do(http.MethodPost, testProxyPath, testAccessToken, `{"chat_id":"42","message":"<b>hi</b>","parse_mode":"HTML"}`)
+
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204; body %q", rec.Code, rec.Body)
+	}
+	if got := (*calls)[0].Body; got.ParseMode != "HTML" || got.Text != "<b>hi</b>" {
+		t.Fatalf("sent %+v, want parse_mode HTML and untouched text", got)
+	}
+}
+
+func utf16Len(s string) int { return len(utf16.Encode([]rune(s))) }
+
+func TestProxyTruncatesLongPlainText(t *testing.T) {
+	tests := []struct {
+		name, message string
+		want          string // "" means: must arrive unchanged
+	}{
+		{"exactly the limit is untouched", strings.Repeat("a", 4096), ""},
+		{"one over the limit is cut", strings.Repeat("a", 4097), strings.Repeat("a", 4095) + "…"},
+		{"cyrillic counts as one unit", strings.Repeat("я", 5000), strings.Repeat("я", 4095) + "…"},
+		// Emoji take two UTF-16 units; a pair must never be split in half.
+		{"emoji are not split", "a" + strings.Repeat("😀", 2100), "a" + strings.Repeat("😀", 2047) + "…"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := fakeTelegram(t, http.StatusOK, `{"ok":true}`)
+			body, _ := json.Marshal(TelegramRequest{ChatID: "42", Message: tt.message})
+
+			rec := do(http.MethodPost, testProxyPath, testAccessToken, string(body))
+
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("status = %d, want 204", rec.Code)
+			}
+			want := tt.want
+			if want == "" {
+				want = tt.message
+			}
+			got := (*calls)[0].Body.Text
+			if got != want {
+				t.Fatalf("sent %d UTF-16 units ending %q, want %d ending %q",
+					utf16Len(got), got[max(0, len(got)-12):], utf16Len(want), want[max(0, len(want)-12):])
+			}
+			if utf16Len(got) > 4096 {
+				t.Fatalf("sent %d UTF-16 units, over Telegram's 4096 limit", utf16Len(got))
+			}
+		})
+	}
+}
+
+func TestProxyDoesNotTruncateFormattedText(t *testing.T) {
+	// Cutting HTML/Markdown could leave an unclosed tag that Telegram rejects
+	// with a confusing error, so formatted text goes through as is.
+	calls := fakeTelegram(t, http.StatusOK, `{"ok":true}`)
+	long := "<b>" + strings.Repeat("a", 5000) + "</b>"
+	body, _ := json.Marshal(map[string]string{"chat_id": "42", "message": long, "parse_mode": "HTML"})
+
+	do(http.MethodPost, testProxyPath, testAccessToken, string(body))
+
+	if got := (*calls)[0].Body.Text; got != long {
+		t.Fatalf("formatted text was changed: sent %d bytes, want %d", len(got), len(long))
 	}
 }
 
